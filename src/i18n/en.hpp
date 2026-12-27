@@ -212,4 +212,20 @@ static const LangStrings LANG_EN = {
     .fw_error         = "Error:",
     .fw_err_no_marker = "not a modbusproxy firmware (project marker missing); not installed",
     .fw_err_aborted   = "upload interrupted; not installed",
+
+    // --- Diagnóstico: vigilancia de cliente ---
+    .dbg_h3              = "Diagnostics",
+    .watch_enable        = "Client watch (debug mode)",
+    .watch_note          = "Records every request from the given IP: catalog of requested registers and last 400 requests. RAM only (lost on reboot). Shown in Modbus Log and downloadable as CSV.",
+    .watch_ip            = "Watched client IP",
+    .opt_off             = "Disabled",
+    .watch_h3            = "Client watch (debug)",
+    .watch_off           = "Disabled. Enable it and set the IP in Configuration &rarr; Diagnostics.",
+    .watch_total         = "Recorded requests: ",
+    .watch_download      = "Download client log (CSV)",
+    .watch_clear         = "Clear",
+    .watch_clear_confirm = "Clear the client watch records?",
+    .watch_col_hits      = "Requests",
+    .watch_col_last      = "Last",
+    .watch_col_data      = "Last OK data",
 };

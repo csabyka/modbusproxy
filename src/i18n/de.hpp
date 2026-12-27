@@ -212,4 +212,20 @@ static const LangStrings LANG_DE = {
     .fw_error         = "Fehler:",
     .fw_err_no_marker = "keine modbusproxy-Firmware (Projektmarkierung fehlt); nicht installiert",
     .fw_err_aborted   = "Upload abgebrochen; nicht installiert",
+
+    // --- Diagnóstico: vigilancia de cliente ---
+    .dbg_h3              = "Diagnose",
+    .watch_enable        = "Client-&Uuml;berwachung (Debug-Modus)",
+    .watch_note          = "Zeichnet alle Anfragen der angegebenen IP auf: Katalog der abgefragten Register und die letzten 400 Anfragen. Nur im RAM (geht beim Neustart verloren). Anzeige im Modbus-Log, Download als CSV.",
+    .watch_ip            = "IP des &uuml;berwachten Clients",
+    .opt_off             = "Deaktiviert",
+    .watch_h3            = "Client-&Uuml;berwachung (Debug)",
+    .watch_off           = "Deaktiviert. Unter Konfiguration &rarr; Diagnose aktivieren und IP angeben.",
+    .watch_total         = "Aufgezeichnete Anfragen: ",
+    .watch_download      = "Client-Log herunterladen (CSV)",
+    .watch_clear         = "L&ouml;schen",
+    .watch_clear_confirm = "Aufzeichnungen der &Uuml;berwachung l&ouml;schen?",
+    .watch_col_hits      = "Anfragen",
+    .watch_col_last      = "Letzte",
+    .watch_col_data      = "Letzte OK-Daten",
 };

@@ -219,4 +219,20 @@ struct LangStrings {
     const char* fw_error;
     const char* fw_err_no_marker;
     const char* fw_err_aborted;
+
+    // --- Diagnóstico: vigilancia de cliente ---
+    const char* dbg_h3;
+    const char* watch_enable;
+    const char* watch_note;
+    const char* watch_ip;
+    const char* opt_off;
+    const char* watch_h3;
+    const char* watch_off;
+    const char* watch_total;
+    const char* watch_download;
+    const char* watch_clear;
+    const char* watch_clear_confirm;
+    const char* watch_col_hits;
+    const char* watch_col_last;
+    const char* watch_col_data;
 };

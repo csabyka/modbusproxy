@@ -212,4 +212,20 @@ static const LangStrings LANG_ES = {
     .fw_error         = "Error:",
     .fw_err_no_marker = "no es un firmware de modbusproxy (falta la marca del proyecto); no se ha instalado",
     .fw_err_aborted   = "subida interrumpida; no se ha instalado",
+
+    // --- Diagnóstico: vigilancia de cliente ---
+    .dbg_h3              = "Diagn&oacute;stico",
+    .watch_enable        = "Vigilancia de cliente (modo debug)",
+    .watch_note          = "Registra todas las peticiones de la IP indicada: cat&aacute;logo de registros pedidos y &uacute;ltimas 400 peticiones. Solo en RAM (se pierde al reiniciar). Se consulta en Log Modbus y se descarga en CSV.",
+    .watch_ip            = "IP del cliente vigilado",
+    .opt_off             = "Desactivado",
+    .watch_h3            = "Vigilancia de cliente (debug)",
+    .watch_off           = "Desactivada. Act&iacute;vala e indica la IP en Configuraci&oacute;n &rarr; Diagn&oacute;stico.",
+    .watch_total         = "Peticiones registradas: ",
+    .watch_download      = "Descargar log del cliente (CSV)",
+    .watch_clear         = "Borrar",
+    .watch_clear_confirm = "&iquest;Borrar el registro de la vigilancia?",
+    .watch_col_hits      = "Peticiones",
+    .watch_col_last      = "&Uacute;ltima",
+    .watch_col_data      = "&Uacute;ltimos datos OK",
 };

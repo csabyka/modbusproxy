@@ -127,6 +127,10 @@ struct AppConfig {
     uint8_t  testFunc       = 0x03;          // Código de función (1..127)
     uint16_t testRegister   = 30000;         // Registro inicial
     uint16_t testRegCount   = 15;            // Número de registros
+
+    // --- Diagnóstico: vigilancia de cliente (ver src/client_watch.hpp) ---
+    bool     watchOn        = false;         // Modo debug: vigilar las peticiones de watchIP
+    char     watchIP[16]    = "";            // IP del cliente vigilado (p.ej. el cargador V2C)
 };
 
 AppConfig cfg;
@@ -207,6 +211,8 @@ void loadConfig() {
     cfg.testRegCount  = prefs.getUShort("tstCnt",  emma.count);
     if (cfg.targetProfile >= TARGET_PROFILE_COUNT) cfg.targetProfile = TARGET_EMMA;
     if (cfg.testFunc < 1 || cfg.testFunc > 127) cfg.testFunc = emma.func;
+    cfg.watchOn    = prefs.getBool  ("watchOn", false);
+    prefs.getString("watchIP", cfg.watchIP, sizeof(cfg.watchIP));
     prefs.end();
     i18nInit(cfg.lang);
 }
@@ -227,6 +233,10 @@ void saveConfig() {
     prefs.putString("otaPass",    cfg.otaPassword);
     prefs.putString("lang",       cfg.lang);
     saveTargetConfig(prefs);
+    prefs.putBool  ("watchOn",    cfg.watchOn);
+    prefs.putString("watchIP",    cfg.watchIP);
+    // Claves del emulador de la 6.3-0 (quitado en la 6.4-0)
+    prefs.remove("emuOn"); prefs.remove("emuUnit"); prefs.remove("emuReg"); prefs.remove("emuInv");
     prefs.putBool("runSetup", false);
     prefs.end();
 }
@@ -250,7 +260,7 @@ const uint32_t RECONNECT_DELAY = 100;   // ms mínimos entre reconexiones al bac
 
 // Versión del firmware: cambiar SOLO aquí. La leen también el CI (nombre de
 // la Release) y pre_upload.py.
-#define FW_VERSION "6.2-0"
+#define FW_VERSION "6.4-0"
 const String FIRMWARE_VERSION = FW_VERSION;
 
 // Marca del proyecto incrustada en el binario. La pestaña Firmware la busca
@@ -300,6 +310,8 @@ struct ModbusTransaction {
     uint8_t  errorCode;      // 0 = sin error; otro = código excepción Modbus
     char     reqHex[80];     // Bytes hex de la request completa
     char     resHex[80];     // Bytes hex de la response completa
+    uint8_t  resDataLen;     // Bytes de datos de una respuesta FC01..04 (máx. 8 guardados)
+    uint8_t  resData[8];     // Primeros bytes de datos (para la vigilancia de cliente)
 };
 
 const int MAX_TX_LOG = 200;
@@ -341,6 +353,12 @@ WebServer webServer(80);
 
 const int MAX_CLIENTS = 4;
 WiFiClient clients[MAX_CLIENTS];
+// Última actividad (millis) de cada plaza. Un cliente que desaparece sin
+// cerrar el TCP (p.ej. al reiniciarse) deja su socket "conectado" para
+// siempre; sin esto ocupa la plaza indefinidamente.
+uint32_t clientLastActivity[MAX_CLIENTS] = {0};
+const uint32_t CLIENT_IDLE_TIMEOUT_MS = 300000;  // Cerrar plazas sin peticiones en 5 min
+const uint32_t CLIENT_EVICT_IDLE_MS   = 30000;   // Con todo lleno, expulsar al más inactivo si lleva >30 s
 WiFiClient backendClient;
 SemaphoreHandle_t backendMutex;
 uint32_t lastBackendConnectAttempt = 0;
@@ -395,6 +413,9 @@ void handleWebFirmware();
 void handleFirmwareUpload();
 void handleFirmwareUploadDone();
 String buildNavBar(const String &activePage);
+void handleWatchCsv();
+void handleWatchClear();
+extern SemaphoreHandle_t watchMutex;
 
 // ====================================================================
 // SUBSECCIÓN "TEST TARGET" — compartida por /config y Setup.
@@ -641,6 +662,8 @@ void setup() {
     webServer.on("/api/status",     handleApiStatus);
     webServer.on("/log",            handleWebLog);
     webServer.on("/log.csv",        handleWebLogCsv);
+    webServer.on("/watch.csv",      HTTP_GET,  handleWatchCsv);
+    webServer.on("/watch/clear",    HTTP_POST, handleWatchClear);
     webServer.on("/config",         HTTP_GET,  handleWebConfig);
     webServer.on("/config/save",    HTTP_POST, handleWebConfigSave);
     webServer.on("/factory-reset",  HTTP_POST, handleFactoryReset);
@@ -652,6 +675,7 @@ void setup() {
 
     backendMutex = xSemaphoreCreateMutex();
     txLogMutex   = xSemaphoreCreateMutex();
+    watchMutex   = xSemaphoreCreateMutex();
 
     // ----------------------------------------------------------
     // VOLCADO DE INFORMACIÓN DE RED POR PUERTO SERIE AL ARRANQUE
@@ -779,6 +803,7 @@ void handleReboot() {
     html += L->reboot_redirect;
     html += F("</p></body></html>");
     webServer.send(200, "text/html", html);
+    markFirmwareValid();   // reinicio voluntario: no debe disparar el rollback
     delay(1000);
     ESP.restart();
 }
@@ -836,6 +861,7 @@ void handleFactoryReset() {
     html += "</p></body></html>";
 
     webServer.send(200, "text/html", html);
+    markFirmwareValid();   // reinicio voluntario: no debe disparar el rollback
     delay(1500);
     ESP.restart();
 }
@@ -857,6 +883,9 @@ String htmlEscape(const char* s) {
     }
     return out;
 }
+
+// Vigilancia de cliente (modo debug)
+#include "client_watch.hpp"
 
 void handleWebConfig() {
     String html = "<!DOCTYPE html><html lang='";
@@ -993,6 +1022,9 @@ void handleWebConfig() {
 
     // ---- SECCIÓN: DISPOSITIVO DESTINO / TEST DE ARRANQUE ----
     appendTargetConfigForm(html, "");
+
+    // ---- SECCIÓN: DIAGNÓSTICO ----
+    appendWatchConfigForm(html);
 
     // ---- SECCIÓN: RED ESTÁTICA ----
     html += "<h3>";
@@ -1150,6 +1182,7 @@ void handleWebConfigSave() {
     if (port > 0 && port <= 65535) cfg.modbusPort = (uint16_t)port;
 
     readTargetConfigArgs(webServer);
+    readWatchConfigArgs(webServer);
 
     val = webServer.arg("localIP"); val.trim();
     if (val.length() > 0) strncpy(cfg.localIP, val.c_str(), sizeof(cfg.localIP) - 1);
@@ -1194,6 +1227,7 @@ void handleWebConfigSave() {
     html += L->cfg_saved_redirect;
     html += "</p></body></html>";
     webServer.send(200, "text/html", html);
+    markFirmwareValid();   // reinicio voluntario: no debe disparar el rollback
 
     delay(1500); // Tiempo para que el navegador reciba la respuesta
     ESP.restart();
@@ -1371,6 +1405,10 @@ void handleApiStatus() {
     json += "\"test_reg_count\":" + String(cfg.testRegCount) + ",";
     json += "\"active_clients\":" + String(activeSockets) + ",";
     json += "\"max_clients\":" + String(MAX_CLIENTS) + ",";
+    json += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
+    json += "\"watch_on\":" + String(cfg.watchOn ? "true" : "false") + ",";
+    json += "\"watch_ip\":\"" + String(cfg.watchIP) + "\",";
+    json += "\"watch_total\":" + String(watchTotal) + ",";
     json += "\"debug_attempts\":" + String(emmaDebugAttempts) + ",";
     json += "\"debug_stage\":\"" + emmaDebugStage + "\",";
     json += "\"debug_error\":\"" + emmaDebugError + "\"";
@@ -1418,6 +1456,8 @@ void handleApiStatus() {
     html += "<div class='wrap'><h1>";
     html += L->log_h1;
     html += "</h1>";
+
+    appendWatchSection(html);
 
     // Toolbar
     html += "<div class='toolbar'>";
@@ -1586,6 +1626,130 @@ static inline int logIndex(int head, int n) {
     return ((head - 1 - n) % MAX_TX_LOG + MAX_TX_LOG) % MAX_TX_LOG;
 }
 
+// ---- Interpretacion legible de request/response (a partir del hex guardado) ----
+static int hexNib(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static int hexToBytes(const char* s, uint8_t* out, int maxLen) {
+    int n = 0;
+    while (*s && n < maxLen) {
+        while (*s == ' ') s++;
+        int h = hexNib(s[0]);
+        int l = s[0] ? hexNib(s[1]) : -1;
+        if (h < 0 || l < 0) break;
+        out[n++] = (uint8_t)((h << 4) | l);
+        s += 2;
+    }
+    return n;
+}
+
+static const char* excName(uint8_t c) {
+    switch (c) {
+        case 0x01: return "Illegal Function";
+        case 0x02: return "Illegal Data Address";
+        case 0x03: return "Illegal Data Value";
+        case 0x04: return "Server Device Failure";
+        case 0x05: return "Acknowledge";
+        case 0x06: return "Server Device Busy";
+        case 0x0A: return "Gateway Path Unavailable";
+        case 0x0B: return "Gateway Target No Response";
+        default:   return "Exception";
+    }
+}
+
+// Escribe en 'out' dos lineas: "-> request" y "<- response"
+// Trama MBAP: [0-1]=TID [2-3]=proto [4-5]=len [6]=unit [7]=FC [8..]=datos
+static void decodeTxReadable(const ModbusTransaction &t, String &out) {
+    uint8_t rq[48], rs[48];
+    int nq = hexToBytes(t.reqHex, rq, sizeof(rq));
+    int ns = hexToBytes(t.resHex, rs, sizeof(rs));
+    char b[72];
+
+    // ----- Request -----
+    out += "&rarr; ";
+    switch (t.funcCode) {
+        case 0x01: snprintf(b, sizeof(b), "Read Coils %u x%u", t.regAddress, t.regCount); out += b; break;
+        case 0x02: snprintf(b, sizeof(b), "Read DI %u x%u",    t.regAddress, t.regCount); out += b; break;
+        case 0x03: snprintf(b, sizeof(b), "Read HR %u x%u",    t.regAddress, t.regCount); out += b; break;
+        case 0x04: snprintf(b, sizeof(b), "Read IR %u x%u",    t.regAddress, t.regCount); out += b; break;
+        case 0x05:
+            snprintf(b, sizeof(b), "Write Coil %u = %s", t.regAddress,
+                     (nq >= 12 && rq[10] == 0xFF) ? "ON" : "OFF");
+            out += b; break;
+        case 0x06:
+            if (nq >= 12) snprintf(b, sizeof(b), "Write Reg %u = %u", t.regAddress, (unsigned)((rq[10] << 8) | rq[11]));
+            else          snprintf(b, sizeof(b), "Write Reg %u", t.regAddress);
+            out += b; break;
+        case 0x0F: snprintf(b, sizeof(b), "Write Coils %u x%u", t.regAddress, t.regCount); out += b; break;
+        case 0x10: {
+            snprintf(b, sizeof(b), "Write Regs %u x%u", t.regAddress, t.regCount);
+            out += b;
+            int cnt = (nq >= 15) ? min((int)t.regCount, (nq - 13) / 2) : 0;
+            if (cnt > 0) {
+                out += " = [";
+                for (int i = 0; i < cnt; i++) {
+                    if (i) out += ", ";
+                    out += String((unsigned)((rq[13 + 2 * i] << 8) | rq[14 + 2 * i]));
+                }
+                if (cnt < (int)t.regCount) out += ", &hellip;";
+                out += "]";
+            }
+            break;
+        }
+        default: snprintf(b, sizeof(b), "FC 0x%02X", t.funcCode); out += b;
+    }
+
+    // ----- Response -----
+    out += "<br>&larr; ";
+    if (!t.responseOk) {
+        out += "<span style='color:#f5b8b8;'>no response</span>";
+        return;
+    }
+    if (t.errorCode != 0) {
+        snprintf(b, sizeof(b), "EXC 0x%02X %s", t.errorCode, excName(t.errorCode));
+        out += "<span style='color:#ffe082;'>"; out += b; out += "</span>";
+        return;
+    }
+    switch (t.funcCode) {
+        case 0x03:
+        case 0x04:
+            if (ns >= 11) {
+                int bc    = rs[8];                      // bytes de datos declarados
+                int total = bc / 2;                     // registros totales
+                int have  = min(bc, ns - 9) / 2;        // registros completos que caben en el log
+                out += "[";
+                for (int i = 0; i < have; i++) {
+                    if (i) out += ", ";
+                    out += String((unsigned)((rs[9 + 2 * i] << 8) | rs[10 + 2 * i]));
+                }
+                if (have < total) { snprintf(b, sizeof(b), ", &hellip; (%d/%d)", have, total); out += b; }
+                out += "]";
+                if (total == 2 && have == 2) {           // par de registros: valor de 32 bit (word alto primero)
+                    uint32_t u = ((uint32_t)rs[9] << 24) | ((uint32_t)rs[10] << 16) | ((uint32_t)rs[11] << 8) | rs[12];
+                    snprintf(b, sizeof(b), " = U32 %lu", (unsigned long)u); out += b;
+                    if ((int32_t)u < 0) { snprintf(b, sizeof(b), " / I32 %ld", (long)(int32_t)u); out += b; }
+                }
+            } else out += "OK";
+            break;
+        case 0x01:
+        case 0x02:
+            if (ns >= 10) {
+                int bc = rs[8];
+                int bits = min((int)t.regCount, 32);
+                out += "bits ";
+                for (int i = 0; i < bits && (i / 8) < bc && (9 + i / 8) < ns; i++)
+                    out += ((rs[9 + i / 8] >> (i % 8)) & 1) ? '1' : '0';
+            } else out += "OK";
+            break;
+        default:
+            out += "OK";
+    }
+}
+
 // Anade al String 'out' una fila <tr> (mismo aspecto que antes)
 static void appendLogRow(String &out, const ModbusTransaction &t, int num) {
     String funcStr;
@@ -1643,6 +1807,9 @@ static void appendLogRow(String &out, const ModbusTransaction &t, int num) {
     out += "<td style='text-align:center;'>" + excStr + "</td>";
     out += "<td class='mono'>" + String(t.reqHex) + "</td>";
     out += "<td class='mono'>" + String(t.resHex) + "</td>";
+    out += "<td class='dec'>";
+    decodeTxReadable(t, out);
+    out += "</td>";
     out += "</tr>";
 }
 
@@ -1712,6 +1879,7 @@ void handleWebLog() {
     html += ".mono{font-family:monospace;font-size:11px;word-break:break-all;color:#a0ffa0;}";
     html += ".fc{font-family:monospace;font-weight:700;color:#ffd700;}";
     html += ".info{color:#888;font-size:13px;}";
+    html += ".dec{font-family:monospace;font-size:11px;color:#c9d1d9;}";
     html += "</style></head><body>";
     html += buildNavBar("log");
     html += "<div class='wrap'><h1>";
@@ -1751,15 +1919,15 @@ void handleWebLog() {
     html += L->log_col_resp; html += "</th><th>";
     html += L->log_col_exc;  html += "</th><th>";
     html += L->log_col_req_hex;  html += "</th><th>";
-    html += L->log_col_resp_hex; html += "</th></tr>";
+    html += L->log_col_resp_hex; html += "</th><th>Decoded</th></tr>";
 
     // Filas (se envian cada ~1,2 KB)
     if (!ok) {
-        html += "<tr><td colspan='13' style='text-align:center;color:#f5b8b8;'>";
+        html += "<tr><td colspan='14' style='text-align:center;color:#f5b8b8;'>";
         html += L->log_mutex_err;
         html += "</td></tr>";
     } else if (total == 0) {
-        html += "<tr><td colspan='13' style='text-align:center;color:#666;padding:20px;'>";
+        html += "<tr><td colspan='14' style='text-align:center;color:#666;padding:20px;'>";
         html += L->log_no_entries;
         html += "</td></tr>";
     } else {
@@ -2060,22 +2228,42 @@ void taskModbusProxy(void *parameter) {
         // 1. Aceptar nuevos clientes entrantes (Home Assistant)
         if (proxyServer.hasClient()) {
             WiFiClient newClient = proxyServer.available();
-            bool slotFound = false;
+            int slot = -1;
             for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (!clients[i] || !clients[i].connected()) {
-                    clients[i] = newClient;
-                    updateClientStats(newClient.remoteIP());
-                    slotFound = true;
-                    break;
-                }
+                if (!clients[i] || !clients[i].connected()) { slot = i; break; }
             }
-            if (!slotFound) newClient.stop();
+            if (slot < 0) {
+                // Todo lleno: liberar la plaza más inactiva si lleva bastante sin hablar
+                uint32_t maxIdle = 0;
+                for (int i = 0; i < MAX_CLIENTS; i++) {
+                    uint32_t idle = millis() - clientLastActivity[i];
+                    if (idle > maxIdle) { maxIdle = idle; slot = i; }
+                }
+                if (maxIdle > CLIENT_EVICT_IDLE_MS) clients[slot].stop();
+                else slot = -1;
+            }
+            if (slot >= 0) {
+                clients[slot] = newClient;
+                clientLastActivity[slot] = millis();
+                updateClientStats(newClient.remoteIP());
+            } else {
+                newClient.stop();
+            }
+        }
+
+        // 1b. Cerrar plazas inactivas (clientes desaparecidos sin cerrar el TCP)
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i] && clients[i].connected()
+                && millis() - clientLastActivity[i] > CLIENT_IDLE_TIMEOUT_MS) {
+                clients[i].stop();
+            }
         }
 
         // 2. Enrutador Modbus - Anti-fragmentación bidireccional + Log de transacciones
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i] && clients[i].connected()) {
-                if (clients[i].available() >= 7) {
+                if (clients[i].available() >= 7) { 
+                    clientLastActivity[i] = millis();
 
                     // ---- REQUEST: leer MBAP completo (7 bytes) ----
                     uint8_t mbap[7];
@@ -2152,6 +2340,11 @@ void taskModbusProxy(void *parameter) {
                                                     // Detectar excepción Modbus (bit 7 del funcCode activo)
                                                     if (resPduLen >= 2 && (resPdu[0] & 0x80)) {
                                                         txEntry.errorCode = resPdu[1];
+                                                    } else if (resPduLen >= 2 && resPdu[0] >= 0x01 && resPdu[0] <= 0x04) {
+                                                        uint8_t n = resPdu[1];
+                                                        if (n > resPduLen - 2) n = resPduLen - 2;
+                                                        txEntry.resDataLen = n > 8 ? 8 : n;
+                                                        memcpy(txEntry.resData, resPdu + 2, txEntry.resDataLen);
                                                     }
 
                                                     // Ensamblar trama respuesta completa (atómica)
@@ -2203,8 +2396,9 @@ void taskModbusProxy(void *parameter) {
                         txEntry.requestOk = false;
                     }
 
-                    // Registrar transacción en el log circular
+                    // Registrar transacción en el log circular (+ vigilancia de cliente)
                     logTransaction(txEntry);
+                    watchRecord(txEntry);
                 }
             }
         }
