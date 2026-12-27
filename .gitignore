@@ -9,6 +9,10 @@ repomix-output.xml
 src/secrets.h
 secrets.ini
 scripts/local_config.py
+apply_log_handlers.py
+conflict.txt
+log_handlers.hpp
+platformio.ini_orig
 
 # Archivos temporales de sistema o compilación local
 .DS_Store
